@@ -1291,6 +1291,8 @@ def fused_topk_cpu(
     num_token_non_padded: Optional[torch.Tensor] = None,
     ep_start: Optional[int] = None,
     ep_end: Optional[int] = None,
+    ep_interleaved_size: int = 0,
+    ep_rank: int = 0,
 ):
     if num_fused_shared_experts != 0:
         raise ValueError(
@@ -1304,7 +1306,7 @@ def fused_topk_cpu(
         raise ValueError("packed_out is not supported for CPU fused topk")
     if num_token_non_padded is not None:
         raise ValueError("num_token_non_padded is not supported for CPU fused topk")
-    if ep_start is not None or ep_end is not None:
+    if ep_start is not None or ep_end is not None or ep_interleaved_size > 1:
         raise ValueError(
             "EP local expert remapping is not supported for CPU fused topk"
         )
@@ -1376,6 +1378,8 @@ def fused_topk(
     num_token_non_padded: Optional[torch.Tensor] = None,
     ep_start: Optional[int] = None,
     ep_end: Optional[int] = None,
+    ep_interleaved_size: int = 0,
+    ep_rank: int = 0,
 ):
     assert hidden_states.shape[0] == gating_output.shape[0], "Number of tokens mismatch"
 
@@ -1457,6 +1461,8 @@ def fused_topk(
                 num_token_non_padded=num_token_non_padded,
                 ep_start=ep_start,
                 ep_end=ep_end,
+                ep_interleaved_size=ep_interleaved_size,
+                ep_rank=ep_rank,
             )
         else:
             topk_softmax(
@@ -1507,6 +1513,8 @@ def fused_topk(
                 num_token_non_padded=num_token_non_padded,
                 ep_start=ep_start,
                 ep_end=ep_end,
+                ep_interleaved_size=ep_interleaved_size,
+                ep_rank=ep_rank,
             )
         else:
             if num_fused_shared_experts > 1:
@@ -1798,6 +1806,8 @@ def biased_topk_jit_kernel_impl(
     num_shared_append: int = 0,
     ep_start: Optional[int] = None,
     ep_end: Optional[int] = None,
+    ep_interleaved_size: int = 0,
+    ep_rank: int = 0,
     dp_real_rows: Optional[torch.Tensor] = None,
     padded_id: Optional[int] = None,
     mask_padded_rows: Optional[bool] = None,
@@ -1903,6 +1913,8 @@ def biased_topk_jit_kernel_impl(
             sqrtsoftplus_log1p=sqrtsoftplus_log1p,
             ep_start=ep_start,
             ep_end=ep_end,
+            ep_interleaved_size=ep_interleaved_size,
+            ep_rank=ep_rank,
             dp_real_rows=dp_real_rows,
         )
         topk_weights, topk_ids = (

@@ -602,6 +602,7 @@ def _reference_unfused_ep_gate(
     num_token_non_padded: Optional[torch.Tensor] = None,
     ep_size: int = 2,
     ep_rank: int = 0,
+    interleaved: bool = False,
 ):
     with unittest.mock.patch.object(
         moe_fused_gate_mod.moe_route_warp, "covered", return_value=False
@@ -633,9 +634,14 @@ def _reference_unfused_ep_gate(
         dtype=torch.int32,
         device=scores.device,
     )
-    mapping[ep_rank * num_local_routed : (ep_rank + 1) * num_local_routed] = (
-        torch.arange(num_local_routed, dtype=torch.int32, device=scores.device)
-    )
+    if interleaved:
+        mapping[ep_rank:num_experts:ep_size] = torch.arange(
+            num_local_routed, dtype=torch.int32, device=scores.device
+        )
+    else:
+        mapping[ep_rank * num_local_routed : (ep_rank + 1) * num_local_routed] = (
+            torch.arange(num_local_routed, dtype=torch.int32, device=scores.device)
+        )
     if num_fused_shared_experts > 0:
         mapping[num_experts:] = torch.arange(
             num_local_routed,
@@ -649,8 +655,9 @@ def _reference_unfused_ep_gate(
 
 @pytest.mark.parametrize("m_rows", [0, 1, 7, 48, 64, 1025])
 @pytest.mark.parametrize("ep_size", [2, 4])
+@pytest.mark.parametrize("interleaved", [False, True])
 def test_moe_fused_gate_ep_remap_boundary_tokens_and_padding(
-    m_rows: int, ep_size: int
+    m_rows: int, ep_size: int, interleaved: bool
 ) -> None:
     torch.manual_seed(42 + m_rows + ep_size)
     num_experts, topk = 128, 8
@@ -677,6 +684,15 @@ def test_moe_fused_gate_ep_remap_boundary_tokens_and_padding(
                 num_token_non_padded=num_non_padded,
                 ep_size=ep_size,
                 ep_rank=ep_rank,
+                interleaved=interleaved,
+            )
+            kwargs = (
+                {"ep_interleaved_size": ep_size, "ep_rank": ep_rank}
+                if interleaved
+                else {
+                    "ep_start": ep_rank * (num_experts // ep_size),
+                    "ep_end": (ep_rank + 1) * (num_experts // ep_size),
+                }
             )
             w_fused, ids_fused = moe_fused_gate(
                 scores,
@@ -685,8 +701,7 @@ def test_moe_fused_gate_ep_remap_boundary_tokens_and_padding(
                 scoring_func="softmax",
                 renormalize=True,
                 num_token_non_padded=num_non_padded,
-                ep_start=ep_rank * (num_experts // ep_size),
-                ep_end=(ep_rank + 1) * (num_experts // ep_size),
+                **kwargs,
             )
             assert torch.equal(ids_ref, ids_fused)
             assert torch.allclose(w_ref, w_fused, atol=1e-6, rtol=1e-5)
@@ -704,6 +719,7 @@ def test_moe_fused_gate_ep_remap_boundary_tokens_and_padding(
         (256, 8, 0, "sigmoid", torch.float32, 8, 4, True, 4),
     ],
 )
+@pytest.mark.parametrize("interleaved", [False, True])
 def test_moe_fused_gate_ep_remap_topologies_and_scoring_funcs(
     num_experts: int,
     topk: int,
@@ -714,6 +730,7 @@ def test_moe_fused_gate_ep_remap_topologies_and_scoring_funcs(
     topk_group: int,
     apply_scale: bool,
     ep_size: int,
+    interleaved: bool,
 ) -> None:
     torch.manual_seed(123)
     m_rows = 37
@@ -741,6 +758,15 @@ def test_moe_fused_gate_ep_remap_topologies_and_scoring_funcs(
             num_token_non_padded=num_non_padded,
             ep_size=ep_size,
             ep_rank=ep_rank,
+            interleaved=interleaved,
+        )
+        kwargs = (
+            {"ep_interleaved_size": ep_size, "ep_rank": ep_rank}
+            if interleaved
+            else {
+                "ep_start": ep_rank * (num_experts // ep_size),
+                "ep_end": (ep_rank + 1) * (num_experts // ep_size),
+            }
         )
         w_fused, ids_fused = moe_fused_gate(
             scores,
@@ -754,8 +780,7 @@ def test_moe_fused_gate_ep_remap_topologies_and_scoring_funcs(
             num_expert_group=n_group,
             topk_group=topk_group,
             num_token_non_padded=num_non_padded,
-            ep_start=ep_rank * (num_experts // ep_size),
-            ep_end=(ep_rank + 1) * (num_experts // ep_size),
+            **kwargs,
         )
         assert torch.equal(ids_ref, ids_fused)
         assert torch.allclose(w_ref, w_fused, atol=1e-6, rtol=1e-5)

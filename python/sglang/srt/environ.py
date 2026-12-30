@@ -1950,6 +1950,9 @@ class Envs:
     # Disable fused StandardDispatcher EP expert-ID remap and padded-row masking
     # in moe_fused_gate.
     SGLANG_DISABLE_FUSED_EP_REMAP = EnvBool(False)
+    # Shard routed experts across EP ranks by (expert_id % ep_size == ep_rank)
+    # instead of contiguous rank blocks under StandardDispatcher (disabled under EPLB).
+    SGLANG_ENABLE_EP_INTERLEAVED_EXPERTS = EnvBool(False)
 
     # ===================================================================
     # DeepGEMM Mega MoE

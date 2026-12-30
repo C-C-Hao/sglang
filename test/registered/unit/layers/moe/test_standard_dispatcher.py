@@ -471,6 +471,7 @@ class TestEpStandardDispatcherRemapFusion(CustomTestCase):
             )
         )
         self.enterContext(envs.SGLANG_DISABLE_FUSED_EP_REMAP.override(False))
+        self.enterContext(envs.SGLANG_ENABLE_EP_INTERLEAVED_EXPERTS.override(False))
 
     @staticmethod
     def _resolve_policy(topk_config: TopKConfig):
@@ -504,6 +505,14 @@ class TestEpStandardDispatcherRemapFusion(CustomTestCase):
                 build_ep_remap_kwargs(policy=policy, num_routed_experts=128),
                 {"ep_start": 64, "ep_end": 128},
             )
+            with envs.SGLANG_ENABLE_EP_INTERLEAVED_EXPERTS.override(True):
+                interleaved_policy = self._resolve_policy(base_cfg)
+                self.assertEqual(
+                    build_ep_remap_kwargs(
+                        policy=interleaved_policy, num_routed_experts=128
+                    ),
+                    {"ep_interleaved_size": 2, "ep_rank": 1},
+                )
             with envs.SGLANG_DISABLE_FUSED_EP_REMAP.override(True):
                 disabled_policy = self._resolve_policy(base_cfg)
                 self.assertFalse(
@@ -718,6 +727,22 @@ class TestEpStandardDispatcherRemapFusion(CustomTestCase):
                     self.assertTrue(kwargs["mask_padded_rows"])
                     self.assertEqual(remapped, expected_fused)
                     self.assertEqual("ep_start" in kwargs, expected_fused)
+
+            with envs.SGLANG_ENABLE_EP_INTERLEAVED_EXPERTS.override(True):
+                interleaved_policy = self._resolve_policy(cfg_softmax)
+                kwargs, _, remapped = prepare_softmax_topk_kwargs(
+                    policy=interleaved_policy,
+                    topk_config=cfg_softmax,
+                    router_logits=torch.empty((8192, 128), dtype=torch.bfloat16),
+                    scoring_func="softmax",
+                    top_k_for_gate=8,
+                    num_shared_topk_slots_for_gate=0,
+                    num_token_non_padded=None,
+                    expert_location_dispatch_info=None,
+                    routing_overridden=False,
+                )
+                self.assertTrue(remapped)
+                self.assertEqual(kwargs["ep_interleaved_size"], 2)
 
     def test_ep_local_mapped_no_double_remap_on_default_mapping(self):
         cfg = MoeRunnerConfig(
@@ -962,6 +987,231 @@ class TestEpStandardDispatcherRemapFusion(CustomTestCase):
                     self.assertTrue(
                         torch.equal(out.topk_output.topk_ids, expected_local)
                     )
+
+    def test_interleaved_ep_weight_loader_mapping(self):
+        fake_moe = SimpleNamespace(
+            moe_ep_size=2,
+            _expert_storage_rank=1,
+            _interleaved_experts=True,
+            _num_global_routed=8,
+            _num_local_routed=4,
+            num_experts=9,
+            num_local_experts=5,
+            _has_fused_shared=True,
+            scheme=None,
+            quant_method=SimpleNamespace(apply=None),
+            quant_config=None,
+            use_flashinfer_trtllm_moe=False,
+        )
+        self.assertEqual(
+            FusedMoE._map_global_expert_id_to_local_expert_id(fake_moe, 0), -1
+        )
+        self.assertEqual(
+            FusedMoE._map_global_expert_id_to_local_expert_id(fake_moe, 1), 0
+        )
+        self.assertEqual(
+            FusedMoE._map_global_expert_id_to_local_expert_id(fake_moe, 7), 3
+        )
+        self.assertEqual(
+            FusedMoE._map_global_expert_id_to_local_expert_id(fake_moe, 8), 4
+        )
+        self.assertEqual(
+            FusedMoE._local_routed_expert_ids(fake_moe, list(range(9))),
+            [1, 3, 5, 7],
+        )
+        full_w = (
+            torch.arange(9, dtype=torch.float32)[:, None, None].expand(9, 4, 4).clone()
+        )
+        param = torch.nn.Parameter(torch.zeros((5, 4, 4)), requires_grad=False)
+        fake_moe._load_model_weight_or_group_weight_scale = (
+            lambda shard_id, shard_dim, loaded_weight, expert_data, is_bias: (
+                expert_data.copy_(loaded_weight)
+            )
+        )
+        FusedMoE.weight_loader_fused(fake_moe, param, full_w, "w13_weight", "w13")
+        self.assertTrue(
+            torch.equal(param[:, 0, 0], torch.tensor([1.0, 3.0, 5.0, 7.0, 8.0]))
+        )
+
+        # FusedMoE.__init__ caches SGLANG_ENABLE_EP_INTERLEAVED_EXPERTS at construction.
+        with envs.SGLANG_ENABLE_EP_INTERLEAVED_EXPERTS.override(True):
+            method = UnquantizedFusedMoEMethod()
+            with patch.object(method, "create_weights"):
+                layer = FusedMoE(
+                    num_experts=4,
+                    top_k=2,
+                    hidden_size=4,
+                    intermediate_size=96,
+                    layer_id=0,
+                    quant_method=method,
+                )
+            self.assertTrue(layer._interleaved_experts)
+            self.assertTrue(layer.dispatcher._interleaved_experts)
+
+    def test_interleaved_ep_gated_to_standard_dispatcher(self):
+        with envs.SGLANG_ENABLE_EP_INTERLEAVED_EXPERTS.override(True):
+            method = UnquantizedFusedMoEMethod()
+            with patch.object(method, "create_weights"):
+                with (
+                    get_flags().moe.override(
+                        runner_backend=MoeRunnerBackend.FLASHINFER_CUTLASS,
+                        a2a_backend=MoeA2ABackend.NONE,
+                    ),
+                    patch.object(
+                        method,
+                        "get_moe_runner_backend",
+                        return_value=MoeRunnerBackend.FLASHINFER_CUTLASS,
+                    ),
+                ):
+                    global_id_layer = FusedMoE(
+                        num_experts=4,
+                        top_k=2,
+                        hidden_size=4,
+                        intermediate_size=96,
+                        layer_id=0,
+                        quant_method=method,
+                    )
+                    self.assertTrue(
+                        global_id_layer.dispatcher.skip_local_expert_mapping
+                    )
+                    self.assertFalse(global_id_layer._interleaved_experts)
+                    self.assertFalse(global_id_layer.dispatcher._interleaved_experts)
+
+                with (
+                    get_exec().moe.override(ep_join_mode="scale"),
+                    get_parallel().override(
+                        elastic_ep_initial_size=2,
+                        ep_join_rank_offset=0,
+                    ),
+                ):
+                    scale_layer = FusedMoE(
+                        num_experts=4,
+                        top_k=2,
+                        hidden_size=4,
+                        intermediate_size=96,
+                        layer_id=0,
+                        quant_method=method,
+                    )
+                    self.assertFalse(scale_layer._interleaved_experts)
+                    self.assertFalse(scale_layer.dispatcher._interleaved_experts)
+
+                with (
+                    get_flags().moe.override(
+                        runner_backend=MoeRunnerBackend.TRITON,
+                        a2a_backend=MoeA2ABackend.DEEPEP,
+                    ),
+                    patch(
+                        "sglang.srt.layers.moe.fused_moe_triton.layer."
+                        "MaybeTboDeepEPDispatcher",
+                        return_value=SimpleNamespace(skip_local_expert_mapping=False),
+                    ),
+                    patch(
+                        "sglang.srt.layers.moe.fused_moe_triton.layer."
+                        "_get_deepep_comm_group",
+                        return_value=None,
+                    ),
+                    patch(
+                        "sglang.srt.layers.moe.fused_moe_triton.layer.get_deepep_mode",
+                        return_value=None,
+                    ),
+                ):
+                    deepep_layer = FusedMoE(
+                        num_experts=4,
+                        top_k=2,
+                        hidden_size=4,
+                        intermediate_size=96,
+                        layer_id=0,
+                        quant_method=method,
+                    )
+                    self.assertFalse(deepep_layer._interleaved_experts)
+
+    def test_interleaved_ep_disabled_under_eplb_placement_update(self):
+        # Regression for EPLB + SGLANG_ENABLE_EP_INTERLEAVED_EXPERTS on
+        # --moe-a2a-backend none: EPLB updates weights assuming contiguous
+        # physical intervals per rank. Updating EP2 / 4-expert placement from
+        # [0, 1, 2, 3] to [1, 0, 2, 3] must keep loader, dispatcher, and router
+        # on contiguous mapping (rank 0 holds physical [0, 1] -> logical [1, 0]).
+        method = UnquantizedFusedMoEMethod()
+        cfg = TopKConfig(
+            top_k=2,
+            runner_backend=MoeRunnerBackend.TRITON,
+            allow_routed_experts_capture=False,
+            layer_id=0,
+        )
+        logical_to_physical = torch.tensor([1, 0, 2, 3], dtype=torch.int32)
+        logical_ids = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+        physical_ids = logical_to_physical[logical_ids]
+
+        with (
+            envs.SGLANG_ENABLE_EP_INTERLEAVED_EXPERTS.override(True),
+            patch.object(method, "create_weights"),
+        ):
+            for override_kwargs in (
+                {"enable_eplb": True},
+                {"init_expert_location": "custom_placement.json"},
+                {"ep_num_redundant_experts": 2},
+            ):
+                with (
+                    self.subTest(**override_kwargs),
+                    get_exec().moe.override(**override_kwargs),
+                ):
+                    policy = resolve_ep_remap_policy(
+                        topk_config=cfg,
+                        is_cuda=True,
+                        use_aiter=False,
+                        is_xpu=False,
+                        is_expert_remapping_enabled_fn=topk_module.is_expert_remapping_enabled,
+                    )
+                    self.assertFalse(policy.interleaved)
+                    self.assertFalse(policy.can_fuse_static)
+
+                    for ep_rank, expected_map, expected_local in (
+                        (
+                            0,
+                            [0, 1, -1, -1],
+                            torch.tensor([[1, 0], [-1, -1]], dtype=torch.int32),
+                        ),
+                        (
+                            1,
+                            [-1, -1, 0, 1],
+                            torch.tensor([[-1, -1], [0, 1]], dtype=torch.int32),
+                        ),
+                    ):
+                        with get_parallel().override(
+                            tp_rank=ep_rank,
+                            attn_tp_rank=ep_rank,
+                            moe_ep_rank=ep_rank,
+                        ):
+                            layer = FusedMoE(
+                                num_experts=4,
+                                top_k=2,
+                                hidden_size=4,
+                                intermediate_size=96,
+                                layer_id=0,
+                                quant_method=method,
+                            )
+                            self.assertFalse(layer._interleaved_experts)
+                            self.assertFalse(layer.dispatcher._interleaved_experts)
+                            loader_map = [
+                                layer._map_global_expert_id_to_local_expert_id(e)
+                                for e in range(4)
+                            ]
+                            self.assertEqual(loader_map, expected_map)
+                            self.assertEqual(
+                                layer.dispatcher._build_local_expert_mapping().tolist(),
+                                expected_map,
+                            )
+                            out = layer.dispatcher.dispatch(
+                                torch.ones((2, 4)),
+                                StandardTopKOutput(
+                                    torch.ones((2, 2), dtype=torch.float32) * 0.5,
+                                    physical_ids.clone(),
+                                    torch.ones((2, 4)),
+                                ),
+                            )
+                            self.assertTrue(
+                                torch.equal(out.topk_output.topk_ids, expected_local)
+                            )
 
 
 if __name__ == "__main__":

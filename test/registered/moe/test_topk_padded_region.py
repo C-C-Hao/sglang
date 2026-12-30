@@ -479,6 +479,7 @@ class TestEpRemapFusionRuntime(CustomTestCase):
             get_context().override_server_args(model_path="dummy", device="cuda")
         )
         self.enterContext(envs.SGLANG_DISABLE_FUSED_EP_REMAP.override(False))
+        self.enterContext(envs.SGLANG_ENABLE_EP_INTERLEAVED_EXPERTS.override(False))
         self.enterContext(
             get_flags().moe.override(
                 runner_backend=MoeRunnerBackend.TRITON,

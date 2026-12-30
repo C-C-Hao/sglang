@@ -29,6 +29,7 @@ class EpRemapPolicy(msgspec.Struct, frozen=True):
     can_fuse_static: bool = False
     ep_size: int = 1
     ep_rank: int = 0
+    interleaved: bool = False
 
 
 def resolve_ep_remap_policy(
@@ -55,6 +56,10 @@ def resolve_ep_remap_policy(
     if ep_size <= 1:
         return EpRemapPolicy(allow_padded_row_mask=allow_padded_row_mask)
     ep_rank = parallel.moe_ep_rank
+    expert_remapping_enabled = is_expert_remapping_enabled_fn()
+    interleaved = (
+        envs.SGLANG_ENABLE_EP_INTERLEAVED_EXPERTS.get() and not expert_remapping_enabled
+    )
     runner_backend = topk_config.runner_backend or get_moe_runner_backend()
 
     # Lazy import: standard.py imports topk.py at module load time.
@@ -73,7 +78,7 @@ def resolve_ep_remap_policy(
         and get_moe_a2a_backend().is_none()
         and not _keeps_global_expert_ids(runner_backend)
         and not should_use_flashinfer_cutlass_moe_fp4_allgather()
-        and not is_expert_remapping_enabled_fn()
+        and not expert_remapping_enabled
         and not has_per_rank_fused_shared_slots(topk_config.num_shared_topk_slots)
         and not (
             topk_config.num_shared_topk_slots > 0
@@ -85,6 +90,7 @@ def resolve_ep_remap_policy(
         can_fuse_static=can_fuse_static,
         ep_size=ep_size,
         ep_rank=ep_rank,
+        interleaved=interleaved,
     )
 
 
@@ -118,6 +124,8 @@ def can_fuse_ep_local_expert_remap(
 
 
 def build_ep_remap_kwargs(*, policy: EpRemapPolicy, num_routed_experts: int) -> dict:
+    if policy.interleaved:
+        return {"ep_interleaved_size": policy.ep_size, "ep_rank": policy.ep_rank}
     num_local_routed = num_routed_experts // policy.ep_size
     return {
         "ep_start": policy.ep_rank * num_local_routed,
@@ -127,6 +135,7 @@ def build_ep_remap_kwargs(*, policy: EpRemapPolicy, num_routed_experts: int) -> 
 
 def should_prefer_warp_plus_triton_remap(
     *,
+    policy: EpRemapPolicy,
     router_logits: torch.Tensor,
     correction_bias: Optional[torch.Tensor],
     scoring_func: str,
@@ -136,6 +145,8 @@ def should_prefer_warp_plus_triton_remap(
     topk_group: int = 1,
 ) -> bool:
     """Keep moe_route_warp + Triton remap when it beats the fused Triton router."""
+    if policy.interleaved:
+        return False
     from sglang.kernels.ops.moe import moe_route_warp
 
     num_rows, num_experts = router_logits.shape
@@ -205,6 +216,7 @@ def prepare_biased_topk_ep_kwargs(
         routing_overridden=routing_overridden,
         use_custom_local_expert_mapping=topk_config.use_custom_local_expert_mapping,
     ) and not should_prefer_warp_plus_triton_remap(
+        policy=policy,
         router_logits=router_logits,
         correction_bias=correction_bias,
         scoring_func=scoring_func,
@@ -258,6 +270,7 @@ def prepare_softmax_topk_kwargs(
         routing_overridden=routing_overridden,
         use_custom_local_expert_mapping=topk_config.use_custom_local_expert_mapping,
     ) and not should_prefer_warp_plus_triton_remap(
+        policy=policy,
         router_logits=router_logits,
         correction_bias=None,
         scoring_func=scoring_func,

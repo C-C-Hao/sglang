@@ -16,6 +16,7 @@ from sglang.srt.layers.dp_attention import (
     mask_dp_pad_moe_topk_ids,
     mask_zero_hidden_moe_topk_ids,
 )
+from sglang.srt.layers.moe import get_moe_a2a_backend
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.token_dispatcher.base import (
     BaseDispatcher,
@@ -29,12 +30,13 @@ from sglang.srt.layers.moe.topk import (
     StandardTopKOutputLocalMapped,
     TopKOutput,
     TopKOutputChecker,
+    is_expert_remapping_enabled,
 )
 from sglang.srt.layers.moe.utils import (
     get_moe_runner_backend,
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
-from sglang.srt.runtime_context import get_lora, get_parallel
+from sglang.srt.runtime_context import get_exec, get_lora, get_parallel
 from sglang.srt.utils.device import get_device, is_hip
 
 _MASK_DP_PAD_MOE = _envs.SGLANG_OPT_MASK_DP_PAD_MOE.get()
@@ -123,7 +125,20 @@ def _keeps_global_expert_ids(backend: Optional[MoeRunnerBackendLike]) -> bool:
     )
 
 
+def is_interleaved_ep_enabled(*, skip_local_expert_mapping: bool = False) -> bool:
+    """Whether strided EP sharding is active for StandardDispatcher and FusedMoE."""
+    # EPLB updates weights assuming contiguous physical slots per rank.
+    return (
+        _envs.SGLANG_ENABLE_EP_INTERLEAVED_EXPERTS.get()
+        and get_moe_a2a_backend().is_none()
+        and not skip_local_expert_mapping
+        and get_exec().moe.ep_join_mode != "scale"
+        and not is_expert_remapping_enabled()
+    )
+
+
 class StandardDispatcher(BaseDispatcher):
+    _interleaved_experts: bool = False
     _default_local_expert_mapping: Optional[torch.Tensor] = None
 
     def __init__(self, moe_runner_config: MoeRunnerConfig):
@@ -157,6 +172,9 @@ class StandardDispatcher(BaseDispatcher):
             self.num_local_experts - self.num_local_shared_experts
         )
         self.moe_ep_rank = get_parallel().moe_ep_rank
+        self._interleaved_experts = is_interleaved_ep_enabled(
+            skip_local_expert_mapping=self.skip_local_expert_mapping
+        )
         self.local_expert_mapping = None
         self._default_local_expert_mapping: Optional[torch.Tensor] = None
         self.expert_mask_gpu = None
@@ -182,9 +200,14 @@ class StandardDispatcher(BaseDispatcher):
         device = get_device()
         routed = self.num_local_routed_experts
         mapping = torch.full((self.num_experts,), -1, dtype=torch.int32, device=device)
-        mapping[self.moe_ep_rank * routed : (self.moe_ep_rank + 1) * routed] = (
-            torch.arange(0, routed, dtype=torch.int32, device=device)
-        )
+        if self._interleaved_experts:
+            mapping[self.moe_ep_rank : routed * self.moe_ep_size : self.moe_ep_size] = (
+                torch.arange(0, routed, dtype=torch.int32, device=device)
+            )
+        else:
+            mapping[self.moe_ep_rank * routed : (self.moe_ep_rank + 1) * routed] = (
+                torch.arange(0, routed, dtype=torch.int32, device=device)
+            )
         if self.num_local_shared_experts > 0:
             mapping[-self.num_local_shared_experts :] = torch.arange(
                 routed,

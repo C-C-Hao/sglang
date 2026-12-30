@@ -75,6 +75,8 @@ def _router_triton_kernel(
     HAS_EP_REMAP: tl.constexpr = False,
     EP_START: tl.constexpr = 0,
     EP_END: tl.constexpr = 0,
+    EP_INTERLEAVED_SIZE: tl.constexpr = 0,
+    EP_RANK: tl.constexpr = 0,
 ) -> None:
     # Row-tiled: each program handles BLOCK_M rows; all reductions run along the
     # expert (N) axis. Tiling rows keeps CTAs large enough to stay occupancy-bound
@@ -260,13 +262,29 @@ def _router_triton_kernel(
     if APPLY_SCALE:
         selected_vals = selected_vals * routed_scaling_factor
     if HAS_EP_REMAP:
-        in_local = (selected_idx >= EP_START) & (selected_idx < EP_END)
-        selected_idx = tl.where(in_local, selected_idx - EP_START, -1)
+        if EP_INTERLEAVED_SIZE > 1:
+            in_local = (
+                (selected_idx >= 0)
+                & (selected_idx < N)
+                & ((selected_idx % EP_INTERLEAVED_SIZE) == EP_RANK)
+            )
+            selected_idx = tl.where(in_local, selected_idx // EP_INTERLEAVED_SIZE, -1)
+        else:
+            in_local = (selected_idx >= EP_START) & (selected_idx < EP_END)
+            selected_idx = tl.where(in_local, selected_idx - EP_START, -1)
     if K_ROUTED < K:
         # The shared expert's contribution is independent of routed normalization.
         is_shared = (offs_k[None, :] >= K_ROUTED) & mask_k_total[None, :]
         shared_weight = 1.0 if APPLY_SCALE else 1.0 / routed_scaling_factor
-        shared_base = (EP_END - EP_START) if HAS_EP_REMAP else N
+        shared_base = (
+            (
+                N // EP_INTERLEAVED_SIZE
+                if EP_INTERLEAVED_SIZE > 1
+                else (EP_END - EP_START)
+            )
+            if HAS_EP_REMAP
+            else N
+        )
         shared_idx = (shared_base + (offs_k - K_ROUTED)).to(tl.int32)[None, :]
         selected_vals = tl.where(is_shared, shared_weight, selected_vals)
         selected_idx = tl.where(is_shared, shared_idx, selected_idx)
@@ -340,6 +358,8 @@ def moe_fused_gate(
     aot_gate_numerics: bool = False,
     ep_start: Optional[int] = None,
     ep_end: Optional[int] = None,
+    ep_interleaved_size: int = 0,
+    ep_rank: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Triton fused router: scoring + bias + topk + (optional) renorm/scale.
 
@@ -360,8 +380,9 @@ def moe_fused_gate(
     ``moe_fused_gate`` bit for bit: the sigmoid through a correctly rounded
     reciprocal, and renormalization by the reciprocal of the sum accumulated in
     selection order. Router implementations with different rounding are bypassed.
-    ``ep_start`` / ``ep_end`` fuse contiguous EP local expert-ID remapping
-    (mapping non-local routed experts to ``-1``) into the router output.
+    ``ep_start`` / ``ep_end`` (contiguous) or ``ep_interleaved_size`` / ``ep_rank``
+    (strided ``expert_id % ep_interleaved_size == ep_rank``) fuse EP local expert-ID
+    remapping (mapping non-local routed experts to ``-1``) into the router output.
     """
     scoring_func = scoring_func.lower()
     scoring_func_int = _SCORING_FUNC_MAP.get(scoring_func)
@@ -407,7 +428,17 @@ def moe_fused_gate(
         assert 0 <= ep_start <= ep_end <= scores.size(1), (
             f"invalid EP slice [{ep_start}, {ep_end}) for {scores.size(1)} experts"
         )
-    has_ep_remap = ep_start is not None
+        assert ep_interleaved_size <= 1, (
+            "ep_start/ep_end and ep_interleaved_size are mutually exclusive"
+        )
+    if ep_interleaved_size > 1:
+        assert scores.size(1) % ep_interleaved_size == 0, (
+            f"num_experts ({scores.size(1)}) must be divisible by ep_interleaved_size ({ep_interleaved_size})"
+        )
+        assert 0 <= ep_rank < ep_interleaved_size, (
+            f"ep_rank ({ep_rank}) out of range for ep_interleaved_size ({ep_interleaved_size})"
+        )
+    has_ep_remap = ep_start is not None or ep_interleaved_size > 1
     if input_ids is not None:
         assert bias_alt is not None and bias_alt_token_id is not None
         assert bias is not None and bias_alt.shape == bias.shape
@@ -588,6 +619,8 @@ def moe_fused_gate(
         HAS_EP_REMAP=has_ep_remap,
         EP_START=0 if ep_start is None else int(ep_start),
         EP_END=0 if ep_end is None else int(ep_end),
+        EP_INTERLEAVED_SIZE=int(ep_interleaved_size),
+        EP_RANK=int(ep_rank),
         num_warps=num_warps,
         **extra,
     )
